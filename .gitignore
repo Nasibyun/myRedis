@@ -1,0 +1,43 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Mac system files
+.DS_Store
+
+# Environment variables
+.env
+.env.*
+
+# IDE files
+.vscode/
+
+# Build files
+build/
+dist/
+*.egg-info/
+
+# Logs
+*.log
+
+
+
+# Training logs
+
+checkpoints/logs/
+
+*.tfevents.*
+
+# Large trained model
+
+checkpoints/best_model.pt
+checkpoints/best_model_old.pt

@@ -1,0 +1,31 @@
+{
+  "overall": {
+    "accuracy": 0.6283333333333333,
+    "precision": 0.5817409766454352,
+    "recall": 0.9133333333333333,
+    "f1": 0.7107652399481194,
+    "threshold": 0.8181818181818182,
+    "roc_auc": 0.7197222222222222,
+    "pr_auc": 0.7230988529615522,
+    "true_positives": 274,
+    "true_negatives": 103,
+    "false_positives": 197,
+    "false_negatives": 26,
+    "specificity": 0.3433333333333333,
+    "npv": 0.7984496124031008
+  },
+  "per_clone_type": {
+    "Non-Clone": {
+      "count": 300,
+      "true_negative_rate": 0.3433333333333333,
+      "false_positive_rate": 0.6566666666666666
+    },
+    "T4 (Semantic)": {
+      "count": 300,
+      "recall": 0.9133333333333333,
+      "precision": 1.0,
+      "f1": 0.9547038327526133,
+      "avg_similarity": 0.9348858594894409
+    }
+  }
+}
