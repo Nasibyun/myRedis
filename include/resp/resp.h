@@ -19,12 +19,11 @@
 ///
 /// This module implements:
 ///   - Resp::parse_command()    — Parse a client command from a read buffer
-///   - Resp::serialize()        — Convert a response string to RESP wire format
+///   - Typed helpers for status, bulk, array, integer and error replies
 ///   - Resp::write_exact()      — Write bytes to a socket reliably
 ///
 /// Milestone 12 — replaces the custom 4-byte length-prefixed protocol
-/// with standard RESP, enabling compatibility with redis-cli and all
-/// standard Redis client libraries.
+/// with the RESP2 subset used by the server and CLI.
 ///
 
 #include "platform/platform.h"
@@ -91,12 +90,13 @@ public:
     /// Each element should already be RESP-encoded (bulk string, integer, etc.)
     static std::string array(const std::vector<std::string>& elements);
 
-    /// Smart serializer: converts a CommandHandler response string into
+    /// Legacy adapter for display text. The live server uses typed replies.
+    /// Converts a display string into
     /// the appropriate RESP wire format by analyzing the response content.
     ///
     /// Handles these patterns:
     ///   "OK"                      → +OK\r\n
-    ///   "PONG"                    → +OK\r\n (simple string)
+    ///   "PONG"                    → +PONG\r\n (simple string)
     ///   "QUEUED"                  → +QUEUED\r\n
     ///   "ERR ..."                 → -ERR ...\r\n
     ///   "WRONGTYPE ..."           → -WRONGTYPE ...\r\n

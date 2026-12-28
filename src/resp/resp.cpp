@@ -1,5 +1,6 @@
 #include "resp/resp.h"
 
+#include <charconv>
 #include <sstream>
 #include <cstring>
 #include <algorithm>
@@ -46,72 +47,53 @@ RespParseResult Resp::parse_resp_array(const std::string& buffer) {
     // Step 1: Read the element count line  *N\r\n
     size_t crlf = find_crlf(buffer, 0);
     if (crlf == std::string::npos) {
-        return {false, true, false, {}, 0};  // Need more data
+        return {false, true, false, {}, 0}; // Need more data
     }
 
-    // Parse the count
-    std::string count_str = buffer.substr(1, crlf - 1);
-    int count;
-    try {
-        count = std::stoi(count_str);
-    } catch (...) {
-        return {false, false, true, {}, 0};  // Protocol error
-    }
-
-    if (count < 0) {
-        // Null array — shouldn't happen for commands, but handle gracefully
+    auto length = [&](size_t start, size_t end, int limit) {
+        int value;
+        auto r = std::from_chars(buffer.data() + start, buffer.data() + end, value);
+        if (r.ec != std::errc{} || r.ptr != buffer.data() + end || value > limit)
+            return -1;
+        return value;
+    };
+    int count = length(1, crlf, 4096);
+    if (count <= 0)
         return {false, false, true, {}, 0};
-    }
-
-    if (count == 0) {
-        return {false, false, true, {}, 0};  // Empty command
-    }
 
     // Step 2: Read each bulk string element
-    size_t pos = crlf + 2;  // Skip past *N\r\n
+    size_t pos = crlf + 2; // Skip past *N\r\n
     std::vector<std::string> parts;
 
     for (int i = 0; i < count; ++i) {
         // Each element should be a bulk string: $<len>\r\n<data>\r\n
         if (pos >= buffer.size()) {
-            return {false, true, false, {}, 0};  // Need more data
+            return {false, true, false, {}, 0}; // Need more data
         }
 
         if (buffer[pos] != '$') {
-            return {false, false, true, {}, 0};  // Protocol error
+            return {false, false, true, {}, 0}; // Protocol error
         }
 
         // Find the length line
         crlf = find_crlf(buffer, pos);
         if (crlf == std::string::npos) {
-            return {false, true, false, {}, 0};  // Need more data
+            return {false, true, false, {}, 0}; // Need more data
         }
 
-        // Parse the bulk string length
-        std::string len_str = buffer.substr(pos + 1, crlf - pos - 1);
-        int len;
-        try {
-            len = std::stoi(len_str);
-        } catch (...) {
-            return {false, false, true, {}, 0};  // Protocol error
-        }
-
-        if (len < 0) {
-            // Null bulk string in a command — treat as empty string
-            parts.push_back("");
-            pos = crlf + 2;
-            continue;
-        }
+        int len = length(pos + 1, crlf, 1024 * 1024);
+        if (len < 0)
+            return {false, false, true, {}, 0};
 
         // Check if we have the complete bulk string data + trailing \r\n
         size_t data_start = crlf + 2;
         if (data_start + static_cast<size_t>(len) + 2 > buffer.size()) {
-            return {false, true, false, {}, 0};  // Need more data
+            return {false, true, false, {}, 0}; // Need more data
         }
 
         // Verify trailing \r\n after the data
         if (buffer[data_start + len] != '\r' || buffer[data_start + len + 1] != '\n') {
-            return {false, false, true, {}, 0};  // Protocol error
+            return {false, false, true, {}, 0}; // Protocol error
         }
 
         parts.push_back(buffer.substr(data_start, len));
@@ -138,26 +120,16 @@ RespParseResult Resp::parse_inline(const std::string& buffer) {
     //
     // We look for \r\n or \n to find the end of the command line.
 
-    size_t crlf = find_crlf(buffer, 0);
-    size_t newline = buffer.find('\n');
-
-    size_t line_end;
-    size_t consume;
-
-    if (crlf != std::string::npos) {
-        line_end = crlf;
-        consume = crlf + 2;
-    } else if (newline != std::string::npos) {
-        line_end = newline;
-        consume = newline + 1;
-    } else {
-        // No complete line yet — need more data
-        // Safety: reject absurdly long lines without a newline
-        if (buffer.size() > 64 * 1024) {
+    const auto newline = buffer.find('\n');
+    if (newline == std::string::npos) {
+        if (buffer.size() > 65536)
             return {false, false, true, {}, 0};
-        }
         return {false, true, false, {}, 0};
     }
+    if (newline > 65536)
+        return {false, false, true, {}, 0};
+    size_t consume = newline + 1;
+    size_t line_end = newline && buffer[newline - 1] == '\r' ? newline - 1 : newline;
 
     std::string line = buffer.substr(0, line_end);
 
@@ -193,7 +165,11 @@ std::string Resp::simple_string(const std::string& str) {
 }
 
 std::string Resp::error(const std::string& msg) {
-    return "-" + msg + "\r\n";
+    auto line = msg;
+    for (char& c : line)
+        if (c == '\r' || c == '\n')
+            c = ' ';
+    return "-" + line + "\r\n";
 }
 
 std::string Resp::integer(int64_t val) {
@@ -252,8 +228,7 @@ std::string Resp::serialize_response(const std::string& response) {
 
     // ── Error responses ───────────────────────────────────────
     // Errors start with "ERR", "WRONGTYPE", or "NOAUTH"
-    if (response.substr(0, 4) == "ERR " ||
-        response.substr(0, 3) == "ERR") {
+    if (response.substr(0, 4) == "ERR " || response.substr(0, 3) == "ERR") {
         return error(response);
     }
     if (response.substr(0, 10) == "WRONGTYPE ") {
@@ -314,8 +289,7 @@ std::string Resp::serialize_response(const std::string& response) {
     // ── Pub/Sub push messages ─────────────────────────────────
     // Pattern: "subscribe <channel> <count>" or "unsubscribe <channel> <count>"
     // or "message <channel> <payload>"
-    if (response.substr(0, 10) == "subscribe " ||
-        response.substr(0, 12) == "unsubscribe " ||
+    if (response.substr(0, 10) == "subscribe " || response.substr(0, 12) == "unsubscribe " ||
         response.substr(0, 8) == "message ") {
         // Parse the parts and format as a RESP array
         std::istringstream iss(response);

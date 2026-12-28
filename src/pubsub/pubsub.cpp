@@ -109,7 +109,7 @@ int PubSubManager::publish(const std::string& channel, const std::string& messag
     for (socket_t sub_fd : it->second) {
         // Try to send the message to each subscriber.
         // If send fails, the client has disconnected — mark for cleanup.
-        if (Resp::send_response(sub_fd, push_msg)) {
+        if (sender_ ? sender_(sub_fd, push_msg) : Resp::send_response(sub_fd, push_msg)) {
             ++delivered;
         } else {
             dead_sockets.push_back(sub_fd);

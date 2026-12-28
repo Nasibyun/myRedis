@@ -32,3 +32,12 @@ Thumbs.db
 *.rdb
 *.aof
 dump.myredis
+
+*.mrdb
+*.mrdb.tmp
+*.conf
+.env
+.env.*
+__pycache__/
+out/
+!deploy/database.conf

@@ -1,5 +1,8 @@
 #include "persistence/persistence.h"
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -53,18 +56,17 @@ void Persistence::write_uint32(std::ofstream& out, uint32_t val) {
     uint8_t bytes[4];
     bytes[0] = static_cast<uint8_t>((val >> 24) & 0xFF);
     bytes[1] = static_cast<uint8_t>((val >> 16) & 0xFF);
-    bytes[2] = static_cast<uint8_t>((val >>  8) & 0xFF);
-    bytes[3] = static_cast<uint8_t>((val      ) & 0xFF);
+    bytes[2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+    bytes[3] = static_cast<uint8_t>((val) & 0xFF);
     out.write(reinterpret_cast<const char*>(bytes), 4);
 }
 
 bool Persistence::read_uint32(std::ifstream& in, uint32_t& val) {
     uint8_t bytes[4];
-    if (!in.read(reinterpret_cast<char*>(bytes), 4)) return false;
-    val = (static_cast<uint32_t>(bytes[0]) << 24)
-        | (static_cast<uint32_t>(bytes[1]) << 16)
-        | (static_cast<uint32_t>(bytes[2]) <<  8)
-        | (static_cast<uint32_t>(bytes[3])      );
+    if (!in.read(reinterpret_cast<char*>(bytes), 4))
+        return false;
+    val = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
+          (static_cast<uint32_t>(bytes[2]) << 8) | (static_cast<uint32_t>(bytes[3]));
     return true;
 }
 
@@ -77,22 +79,20 @@ void Persistence::write_int64(std::ofstream& out, int64_t val) {
     bytes[3] = static_cast<uint8_t>((uval >> 32) & 0xFF);
     bytes[4] = static_cast<uint8_t>((uval >> 24) & 0xFF);
     bytes[5] = static_cast<uint8_t>((uval >> 16) & 0xFF);
-    bytes[6] = static_cast<uint8_t>((uval >>  8) & 0xFF);
-    bytes[7] = static_cast<uint8_t>((uval      ) & 0xFF);
+    bytes[6] = static_cast<uint8_t>((uval >> 8) & 0xFF);
+    bytes[7] = static_cast<uint8_t>((uval) & 0xFF);
     out.write(reinterpret_cast<const char*>(bytes), 8);
 }
 
 bool Persistence::read_int64(std::ifstream& in, int64_t& val) {
     uint8_t bytes[8];
-    if (!in.read(reinterpret_cast<char*>(bytes), 8)) return false;
-    uint64_t uval = (static_cast<uint64_t>(bytes[0]) << 56)
-                   | (static_cast<uint64_t>(bytes[1]) << 48)
-                   | (static_cast<uint64_t>(bytes[2]) << 40)
-                   | (static_cast<uint64_t>(bytes[3]) << 32)
-                   | (static_cast<uint64_t>(bytes[4]) << 24)
-                   | (static_cast<uint64_t>(bytes[5]) << 16)
-                   | (static_cast<uint64_t>(bytes[6]) <<  8)
-                   | (static_cast<uint64_t>(bytes[7])      );
+    if (!in.read(reinterpret_cast<char*>(bytes), 8))
+        return false;
+    uint64_t uval =
+        (static_cast<uint64_t>(bytes[0]) << 56) | (static_cast<uint64_t>(bytes[1]) << 48) |
+        (static_cast<uint64_t>(bytes[2]) << 40) | (static_cast<uint64_t>(bytes[3]) << 32) |
+        (static_cast<uint64_t>(bytes[4]) << 24) | (static_cast<uint64_t>(bytes[5]) << 16) |
+        (static_cast<uint64_t>(bytes[6]) << 8) | (static_cast<uint64_t>(bytes[7]));
     val = static_cast<int64_t>(uval);
     return true;
 }
@@ -106,10 +106,14 @@ void Persistence::write_string(std::ofstream& out, const std::string& s) {
 
 bool Persistence::read_string(std::ifstream& in, std::string& s) {
     uint32_t len;
-    if (!read_uint32(in, len)) return false;
+    if (!read_uint32(in, len))
+        return false;
+    if (len > 64 * 1024 * 1024)
+        return false;
     s.resize(len);
     if (len > 0) {
-        if (!in.read(&s[0], len)) return false;
+        if (!in.read(&s[0], len))
+            return false;
     }
     return true;
 }
@@ -118,7 +122,8 @@ bool Persistence::read_string(std::ifstream& in, std::string& s) {
 
 uint32_t Persistence::compute_crc32(const std::string& filepath, size_t length) {
     std::ifstream in(filepath, std::ios::binary);
-    if (!in) return 0;
+    if (!in)
+        return 0;
 
     uint32_t crc = 0xFFFFFFFFu;
     const size_t CHUNK_SIZE = 4096;
@@ -155,12 +160,14 @@ bool Persistence::save(const std::string& filepath, Database& db) {
     std::string tmp_path = filepath + ".tmp";
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-        std::cerr << "[myredis] ERROR: Cannot open " << tmp_path
-                  << " for writing" << std::endl;
+        std::cerr << "[myredis] ERROR: Cannot open " << tmp_path << " for writing" << std::endl;
         return false;
     }
 
     auto now = std::chrono::steady_clock::now();
+    auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
 
     // Count non-expired entries (both string and list keys)
     uint32_t entry_count = 0;
@@ -168,7 +175,7 @@ bool Persistence::save(const std::string& filepath, Database& db) {
         (void)value;
         auto exp_it = snapshot.expiry.find(key);
         if (exp_it != snapshot.expiry.end() && exp_it->second <= now) {
-            continue;  // Skip expired keys
+            continue; // Skip expired keys
         }
         ++entry_count;
     }
@@ -176,7 +183,7 @@ bool Persistence::save(const std::string& filepath, Database& db) {
         (void)list;
         auto exp_it = snapshot.expiry.find(key);
         if (exp_it != snapshot.expiry.end() && exp_it->second <= now) {
-            continue;  // Skip expired keys
+            continue; // Skip expired keys
         }
         ++entry_count;
     }
@@ -189,7 +196,8 @@ bool Persistence::save(const std::string& filepath, Database& db) {
     for (const auto& [key, value] : snapshot.store) {
         auto exp_it = snapshot.expiry.find(key);
         bool expired = (exp_it != snapshot.expiry.end() && exp_it->second <= now);
-        if (expired) continue;
+        if (expired)
+            continue;
 
         bool has_ttl = (exp_it != snapshot.expiry.end());
 
@@ -207,12 +215,11 @@ bool Persistence::save(const std::string& filepath, Database& db) {
         // Value
         write_string(out, value);
 
-        // TTL (remaining milliseconds from now)
+        // Absolute deadline includes time spent offline
         if (has_ttl) {
-            auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                exp_it->second - now
-            ).count();
-            write_int64(out, static_cast<int64_t>(remaining_ms));
+            auto remaining_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(exp_it->second - now).count();
+            write_int64(out, wall_ms + remaining_ms);
         }
     }
 
@@ -220,7 +227,8 @@ bool Persistence::save(const std::string& filepath, Database& db) {
     for (const auto& [key, list] : snapshot.list_store) {
         auto exp_it = snapshot.expiry.find(key);
         bool expired = (exp_it != snapshot.expiry.end() && exp_it->second <= now);
-        if (expired) continue;
+        if (expired)
+            continue;
 
         bool has_ttl = (exp_it != snapshot.expiry.end());
 
@@ -241,12 +249,11 @@ bool Persistence::save(const std::string& filepath, Database& db) {
             write_string(out, elem);
         }
 
-        // TTL (remaining milliseconds from now)
+        // Absolute deadline includes time spent offline
         if (has_ttl) {
-            auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                exp_it->second - now
-            ).count();
-            write_int64(out, static_cast<int64_t>(remaining_ms));
+            auto remaining_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(exp_it->second - now).count();
+            write_int64(out, wall_ms + remaining_ms);
         }
     }
 
@@ -260,13 +267,17 @@ bool Persistence::save(const std::string& filepath, Database& db) {
     }
 
     out.close();
+    if (!out) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
 
     // ── Compute and append CRC32 ──
     // Reopen the temp file to compute CRC of everything written so far
     std::ifstream check_in(tmp_path, std::ios::binary | std::ios::ate);
     if (!check_in) {
-        std::cerr << "[myredis] ERROR: Cannot reopen " << tmp_path
-                  << " for CRC computation" << std::endl;
+        std::cerr << "[myredis] ERROR: Cannot reopen " << tmp_path << " for CRC computation"
+                  << std::endl;
         std::remove(tmp_path.c_str());
         return false;
     }
@@ -284,19 +295,25 @@ bool Persistence::save(const std::string& filepath, Database& db) {
     write_uint32(append_out, crc);
     append_out.close();
 
-    // ── Atomic rename ──
-    // Remove old file, rename tmp → final.
-    // On Windows, std::rename fails if the target exists, so remove first.
-    std::remove(filepath.c_str());
+    if (!append_out) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    // Keep the last successful snapshot if replacement fails.
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path.c_str(), filepath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+#else
     if (std::rename(tmp_path.c_str(), filepath.c_str()) != 0) {
-        std::cerr << "[myredis] ERROR: Failed to rename " << tmp_path
-                  << " to " << filepath << std::endl;
+#endif
+        std::cerr << "[myredis] ERROR: Failed to rename " << tmp_path << " to " << filepath
+                  << std::endl;
         std::remove(tmp_path.c_str());
         return false;
     }
 
-    std::cout << "[myredis] Database saved to " << filepath
-              << " (" << entry_count << " keys)" << std::endl;
+    std::cout << "[myredis] Database saved to " << filepath << " (" << entry_count << " keys)"
+              << std::endl;
     return true;
 }
 
@@ -313,13 +330,13 @@ bool Persistence::load(const std::string& filepath, Database& db) {
     size_t file_size = static_cast<size_t>(in.tellg());
     if (file_size < MAGIC_LEN + 4 + 4) {
         // Too small: needs at least magic(9) + count(4) + crc(4)
-        std::cerr << "[myredis] ERROR: " << filepath
-                  << " is too small to be a valid dump file" << std::endl;
+        std::cerr << "[myredis] ERROR: " << filepath << " is too small to be a valid dump file"
+                  << std::endl;
         return false;
     }
 
     // ── Validate CRC32 ──
-    size_t data_size = file_size - 4;  // Everything except the trailing CRC
+    size_t data_size = file_size - 4; // Everything except the trailing CRC
     in.seekg(0);
 
     uint32_t computed_crc = compute_crc32(filepath, data_size);
@@ -333,15 +350,18 @@ bool Persistence::load(const std::string& filepath, Database& db) {
     }
 
     if (computed_crc != stored_crc) {
-        std::cerr << "[myredis] ERROR: CRC mismatch in " << filepath
-                  << " (file is corrupt)" << std::endl;
+        std::cerr << "[myredis] ERROR: CRC mismatch in " << filepath << " (file is corrupt)"
+                  << std::endl;
         return false;
     }
 
     // ── Read header ──
     in.seekg(0);
     char magic[MAGIC_LEN];
-    if (!in.read(magic, MAGIC_LEN) || std::memcmp(magic, MAGIC, MAGIC_LEN) != 0) {
+    if (!in.read(magic, MAGIC_LEN))
+        return false;
+    const bool legacy = std::memcmp(magic, "MYREDIS01", MAGIC_LEN) == 0;
+    if (!legacy && std::memcmp(magic, MAGIC, MAGIC_LEN) != 0) {
         std::cerr << "[myredis] ERROR: Invalid magic header in " << filepath << std::endl;
         return false;
     }
@@ -354,6 +374,9 @@ bool Persistence::load(const std::string& filepath, Database& db) {
 
     // ── Read entries ──
     auto now = std::chrono::steady_clock::now();
+    auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
     DatabaseSnapshot snapshot;
 
     for (uint32_t i = 0; i < entry_count; ++i) {
@@ -397,7 +420,15 @@ bool Persistence::load(const std::string& filepath, Database& db) {
                 }
 
                 // If the TTL has already elapsed since we saved, skip this key
-                if (ttl_ms <= 0) continue;
+                if (ttl_ms <= 0)
+                    continue;
+                if (!legacy) {
+                    if (ttl_ms <= wall_ms)
+                        continue;
+                    ttl_ms -= wall_ms;
+                }
+                if (ttl_ms > 2147483647000LL)
+                    return false;
             }
 
             snapshot.store[key] = value;
@@ -409,7 +440,8 @@ bool Persistence::load(const std::string& filepath, Database& db) {
             // ── List value ──
             uint32_t elem_count;
             if (!read_uint32(in, elem_count)) {
-                std::cerr << "[myredis] ERROR: Cannot read list element count at entry " << i << std::endl;
+                std::cerr << "[myredis] ERROR: Cannot read list element count at entry " << i
+                          << std::endl;
                 return false;
             }
 
@@ -417,8 +449,8 @@ bool Persistence::load(const std::string& filepath, Database& db) {
             for (uint32_t j = 0; j < elem_count; ++j) {
                 std::string elem;
                 if (!read_string(in, elem)) {
-                    std::cerr << "[myredis] ERROR: Cannot read list element " << j
-                              << " at entry " << i << std::endl;
+                    std::cerr << "[myredis] ERROR: Cannot read list element " << j << " at entry "
+                              << i << std::endl;
                     return false;
                 }
                 list.push_back(std::move(elem));
@@ -432,7 +464,15 @@ bool Persistence::load(const std::string& filepath, Database& db) {
                     return false;
                 }
 
-                if (ttl_ms <= 0) continue;  // Skip expired
+                if (ttl_ms <= 0)
+                    continue;
+                if (!legacy) {
+                    if (ttl_ms <= wall_ms)
+                        continue;
+                    ttl_ms -= wall_ms;
+                }
+                if (ttl_ms > 2147483647000LL)
+                    return false; // Skip expired
             }
 
             snapshot.list_store[key] = std::move(list);
@@ -449,6 +489,8 @@ bool Persistence::load(const std::string& filepath, Database& db) {
     }
 
     // ── Load into database ──
+    if (in.tellg() != static_cast<std::streamoff>(data_size))
+        return false;
     db.load_snapshot(snapshot);
 
     std::cout << "[myredis] Loaded " << snapshot.store.size() + snapshot.list_store.size()

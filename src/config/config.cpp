@@ -11,7 +11,7 @@ Config::Config() {
 
 void Config::set_defaults() {
     config_["port"] = "6399";
-    config_["bind"] = "0.0.0.0";
+    config_["bind"] = "127.0.0.1";
     config_["requirepass"] = "";
     config_["save"] = "0";
     config_["loglevel"] = "notice";
@@ -21,26 +21,28 @@ void Config::set_defaults() {
 bool Config::load_file(const std::string& filepath) {
     std::ifstream file(filepath);
     if (!file.is_open()) {
-        return false;  // File not found is not an error
+        return false; // File not found is not an error
     }
 
     std::string line;
-    int line_num = 0;
+
     while (std::getline(file, line)) {
-        ++line_num;
 
         // Trim leading whitespace
         size_t start = line.find_first_not_of(" \t\r\n");
-        if (start == std::string::npos) continue;  // Empty line
+        if (start == std::string::npos)
+            continue; // Empty line
         line = line.substr(start);
 
         // Skip comments
-        if (line[0] == '#') continue;
+        if (line[0] == '#')
+            continue;
 
         // Parse "key value" pairs
         std::istringstream iss(line);
         std::string key, value;
-        if (!(iss >> key)) continue;
+        if (!(iss >> key))
+            continue;
 
         // Rest of the line is the value (allows spaces in values)
         std::getline(iss >> std::ws, value);
@@ -54,12 +56,13 @@ bool Config::load_file(const std::string& filepath) {
         config_[key] = value;
     }
 
-    return true;
+    return !file.bad();
 }
 
 std::string Config::get(const std::string& key) const {
     auto it = config_.find(key);
-    if (it == config_.end()) return "";
+    if (it == config_.end())
+        return "";
     return it->second;
 }
 
@@ -77,7 +80,7 @@ int Config::port() const {
 
 std::string Config::bind_addr() const {
     std::string addr = get("bind");
-    return addr.empty() ? "0.0.0.0" : addr;
+    return addr.empty() ? "127.0.0.1" : addr;
 }
 
 std::string Config::password() const {

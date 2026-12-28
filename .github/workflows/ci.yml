@@ -1,0 +1,38 @@
+name: Build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --output-on-failure
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify both Docker targets and restart recovery
+        run: |
+          set -eu
+          export MYREDIS_PASSWORD="$(openssl rand -hex 24)"
+          docker compose --profile private up -d --build
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/healthz
+          curl -fsS -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/api/open | grep -q 'page:views'
+          printf 'AUTH %s\nSET recovered yes\nQUIT\n' "$MYREDIS_PASSWORD" | docker compose exec -T database myredis-cli | grep -q OK
+          docker compose restart database
+          sleep 2
+          printf 'AUTH %s\nGET recovered\nQUIT\n' "$MYREDIS_PASSWORD" | docker compose exec -T database myredis-cli | grep -q '"yes"'
+      - if: always()
+        run: docker compose --profile private down

@@ -169,7 +169,7 @@ void test_corrupt_crc() {
     {
         std::fstream f(TEST_FILE, std::ios::binary | std::ios::in | std::ios::out);
         f.seekp(10);  // Past the magic header
-        char bad_byte = 0xFF;
+        char bad_byte = static_cast<char>(0xFF);
         f.write(&bad_byte, 1);
     }
 

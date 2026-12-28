@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: myredis-playground
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz

@@ -1,0 +1,30 @@
+services:
+  playground:
+    build:
+      context: .
+      target: playground
+    ports:
+      - "127.0.0.1:8080:8080"
+    init: true
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+  database:
+    profiles: ["private"]
+    build:
+      context: .
+      target: database
+    ports:
+      - "127.0.0.1:6399:6399"
+    environment:
+      - MYREDIS_PASSWORD
+    volumes:
+      - data:/data
+    restart: on-failure:3
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  data:

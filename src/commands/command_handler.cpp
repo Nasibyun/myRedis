@@ -1,559 +1,316 @@
 #include "commands/command_handler.h"
-#include "persistence/persistence.h"
 #include "networking/server.h"
-#include <sstream>
+#include "persistence/persistence.h"
+#include "resp/resp.h"
 #include <algorithm>
+#include <charconv>
 #include <cctype>
-#include <chrono>
+#include <sstream>
 
 namespace myredis {
+namespace {
+const auto ok = Resp::simple_string("OK");
+const auto wrong_type =
+    Resp::error("WRONGTYPE Operation against a key holding the wrong kind of value");
+const auto bad_integer = Resp::error("ERR value is not an integer or out of range");
+struct Arity {
+    size_t min, max;
+};
+const std::unordered_map<std::string, Arity> commands = {{"PING", {0, 1}},
+                                                         {"ECHO", {1, 1}},
+                                                         {"GET", {1, 1}},
+                                                         {"SET", {2, 4}},
+                                                         {"TYPE", {1, 1}},
+                                                         {"DEL", {1, 4096}},
+                                                         {"EXISTS", {1, 4096}},
+                                                         {"KEYS", {0, 1}},
+                                                         {"DBSIZE", {0, 0}},
+                                                         {"FLUSHDB", {0, 0}},
+                                                         {"TTL", {1, 1}},
+                                                         {"EXPIRE", {2, 2}},
+                                                         {"PERSIST", {1, 1}},
+                                                         {"INCR", {1, 1}},
+                                                         {"DECR", {1, 1}},
+                                                         {"INCRBY", {2, 2}},
+                                                         {"LPUSH", {2, 4096}},
+                                                         {"RPUSH", {2, 4096}},
+                                                         {"LPOP", {1, 1}},
+                                                         {"RPOP", {1, 1}},
+                                                         {"LRANGE", {3, 3}},
+                                                         {"LLEN", {1, 1}},
+                                                         {"LINDEX", {2, 2}},
+                                                         {"MULTI", {0, 0}},
+                                                         {"EXEC", {0, 0}},
+                                                         {"DISCARD", {0, 0}},
+                                                         {"WATCH", {1, 256}},
+                                                         {"UNWATCH", {0, 0}},
+                                                         {"PUBLISH", {2, 2}},
+                                                         {"SUBSCRIBE", {1, 4096}},
+                                                         {"UNSUBSCRIBE", {0, 4096}},
+                                                         {"INFO", {0, 1}},
+                                                         {"SAVE", {0, 0}},
+                                                         {"CONFIG", {1, 3}}};
+std::string upper(std::string value) {
+    for (char& c : value)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return value;
+}
+template <typename T> bool number(const std::string& text, T& value) {
+    auto end = text.data() + text.size();
+    auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+std::string bulk(const std::optional<std::string>& value) {
+    return value ? Resp::bulk_string(*value) : Resp::null_bulk_string();
+}
+std::string strings(std::vector<std::string> values) {
+    for (auto& v : values)
+        v = Resp::bulk_string(v);
+    return Resp::array(values);
+}
+} // namespace
 
-// WRONGTYPE error message — same as Redis
-static const std::string WRONGTYPE_ERR =
-    "WRONGTYPE Operation against a key holding the wrong kind of value";
+void CommandHandler::clear_watches() {
+    for (const auto& w : watched_)
+        db_.unwatch(w.first);
+    watched_.clear();
+}
 
-CommandHandler::CommandHandler(Database& db, PubSubManager& pubsub, socket_t client_fd)
-    : db_(db), pubsub_(pubsub), client_fd_(client_fd) {}
-
-bool CommandHandler::in_subscription_mode() const {
-    return pubsub_.is_subscribed(client_fd_);
+std::string CommandHandler::finish(bool discard) {
+    bool conflict = false;
+    for (const auto& [key, revision] : watched_) {
+        if (db_.changed(key, revision)) {
+            conflict = true;
+            break;
+        }
+    }
+    clear_watches();
+    multi_ = false;
+    queued_bytes_ = 0;
+    std::vector<Command> pending;
+    pending.swap(queue_);
+    if (discard)
+        return ok;
+    if (aborted_)
+        return Resp::error("EXECABORT Transaction discarded because of previous errors.");
+    if (conflict)
+        return Resp::null_array();
+    std::vector<std::string> replies;
+    size_t size = 0;
+    for (const auto& command : pending) {
+        auto reply = run(command);
+        size += reply.size();
+        if (size <= 8 * 1024 * 1024)
+            replies.push_back(std::move(reply));
+    }
+    if (size > 8 * 1024 * 1024)
+        return Resp::error("ERR transaction ran but reply exceeded output limit");
+    return Resp::array(replies);
 }
 
 std::string CommandHandler::execute(const Command& cmd) {
-    // ── Subscription mode check ──────────────────────────────
-    if (in_subscription_mode()) {
-        if (cmd.name != "SUBSCRIBE" && cmd.name != "UNSUBSCRIBE" && cmd.name != "PING") {
-            return "ERR Can't execute '" + cmd.name +
-                   "': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT are allowed in this context";
+    const auto& name = cmd.name;
+    const auto& args = cmd.args;
+    auto reject = [&](const std::string& message) {
+        if (multi_)
+            aborted_ = true;
+        return Resp::error("ERR " + message);
+    };
+    const auto it = commands.find(name);
+    if (it == commands.end())
+        return reject("unknown command '" + name.substr(0, 64) + "'");
+    if (args.size() < it->second.min || args.size() > it->second.max)
+        return reject("wrong number of arguments for '" + name + "' command");
+    if (in_subscription_mode() && name != "SUBSCRIBE" && name != "UNSUBSCRIBE" && name != "PING")
+        return reject("only SUBSCRIBE, UNSUBSCRIBE, PING and QUIT allowed while subscribed");
+    if (server_ && server_->sandbox() &&
+        (name == "SAVE" || name == "SUBSCRIBE" || name == "UNSUBSCRIBE" || name == "PUBLISH" ||
+         name == "CONFIG"))
+        return reject("disabled in sandbox");
+
+    if (name == "MULTI") {
+        if (multi_)
+            return Resp::error("ERR MULTI calls can not be nested");
+        multi_ = true;
+        aborted_ = false;
+        return ok;
+    }
+    if (name == "EXEC" || name == "DISCARD") {
+        if (!multi_)
+            return reject(name + " without MULTI");
+        return finish(name == "DISCARD");
+    }
+    if (name == "WATCH") {
+        if (multi_)
+            return Resp::error("ERR WATCH inside MULTI is not allowed");
+        size_t total = 0;
+        for (const auto& entry : watched_)
+            total += entry.first.size();
+        for (const auto& key : args)
+            total += key.size();
+        if (watched_.size() + args.size() > 256 || total > 1024 * 1024)
+            return reject("watch limit reached");
+        for (const auto& key : args)
+            if (!watched_.count(key))
+                watched_.emplace(key, db_.watch(key));
+        return ok;
+    }
+    if (multi_) {
+        if (name == "SUBSCRIBE" || name == "UNSUBSCRIBE")
+            return reject("cannot subscribe inside MULTI");
+        size_t cost = name.size() + args.size() * sizeof(std::string);
+        for (const auto& arg : args)
+            cost += arg.size();
+        if (queue_.size() >= 256 || cost + queued_bytes_ > 1024 * 1024)
+            return reject("transaction limit reached");
+        queue_.push_back(cmd);
+        queued_bytes_ += cost;
+        return Resp::simple_string("QUEUED");
+    }
+    return run(cmd);
+}
+
+std::string CommandHandler::run(const Command& cmd) {
+    const auto& n = cmd.name;
+    const auto& a = cmd.args;
+    if (n == "UNWATCH") {
+        clear_watches();
+        return ok;
+    }
+    if (n == "PING" && in_subscription_mode())
+        return strings({"pong", a.empty() ? "" : a[0]});
+    if (n == "PING" || n == "ECHO")
+        return a.empty() ? Resp::simple_string("PONG") : Resp::bulk_string(a[0]);
+    if (n == "DBSIZE")
+        return Resp::integer(db_.dbsize());
+    if (n == "FLUSHDB") {
+        db_.flushdb();
+        return ok;
+    }
+    if (n == "SAVE")
+        return Persistence::save("dump.mrdb", db_) ? ok : Resp::error("ERR snapshot failed");
+    if (n == "INFO")
+        return info();
+    if (n == "CONFIG") {
+        if (a.size() != 2 || upper(a[0]) != "GET")
+            return Resp::error("ERR only CONFIG GET is supported");
+        if (!server_)
+            return Resp::empty_array();
+        if (a[1] == "port")
+            return strings({"port", std::to_string(server_->port())});
+        if (a[1] == "bind")
+            return strings({"bind", server_->host()});
+        if (a[1] == "save")
+            return strings({"save", std::to_string(server_->interval())});
+        return Resp::empty_array();
+    }
+    if (n == "KEYS") {
+        auto keys = db_.keys();
+        if (!a.empty() && a[0] != "*") {
+            const auto star = a[0].find('*');
+            if (star != std::string::npos && star + 1 != a[0].size())
+                return Resp::error("ERR use a literal key or a trailing *");
+            const auto prefix = a[0].substr(0, star);
+            keys.erase(std::remove_if(keys.begin(), keys.end(),
+                                      [&](const auto& k) {
+                                          return star == std::string::npos
+                                                     ? k != prefix
+                                                     : k.compare(0, prefix.size(), prefix) != 0;
+                                      }),
+                       keys.end());
         }
+        std::sort(keys.begin(), keys.end());
+        return strings(std::move(keys));
+    }
+    if (n == "SUBSCRIBE" || n == "UNSUBSCRIBE") {
+        bool sub = n == "SUBSCRIBE";
+        auto results = sub ? pubsub_.subscribe(fd_, a) : pubsub_.unsubscribe(fd_, a);
+        std::string out;
+        for (const auto& [channel, count] : results)
+            out += Resp::array({Resp::bulk_string(sub ? "subscribe" : "unsubscribe"),
+                                Resp::bulk_string(channel), Resp::integer(count)});
+        return out;
     }
 
-    // ── Transaction commands are always executed immediately ───
-    if (cmd.name == "MULTI")   return handle_multi(cmd);
-    if (cmd.name == "EXEC")    return handle_exec(cmd);
-    if (cmd.name == "DISCARD") return handle_discard(cmd);
-    if (cmd.name == "WATCH")   return handle_watch(cmd);
-
-    // ── Queue commands if in transaction mode ─────────────────
-    if (in_multi_) {
-        tx_queue_.push_back(cmd);
-        return "QUEUED";
-    }
-
-    return execute_single(cmd);
-}
-
-std::string CommandHandler::execute_single(const Command& cmd) {
-    // Route to the appropriate handler based on command name
-    if (cmd.name == "PING")    return handle_ping(cmd);
-    if (cmd.name == "SET")     return handle_set(cmd);
-    if (cmd.name == "GET")     return handle_get(cmd);
-    if (cmd.name == "DEL")     return handle_del(cmd);
-    if (cmd.name == "EXISTS")  return handle_exists(cmd);
-    if (cmd.name == "KEYS")    return handle_keys(cmd);
-    if (cmd.name == "DBSIZE")  return handle_dbsize(cmd);
-    if (cmd.name == "FLUSHDB") return handle_flushdb(cmd);
-    if (cmd.name == "EXPIRE")  return handle_expire(cmd);
-    if (cmd.name == "TTL")     return handle_ttl(cmd);
-    if (cmd.name == "PERSIST") return handle_persist(cmd);
-    if (cmd.name == "SAVE")    return handle_save(cmd);
-
-    // List commands
-    if (cmd.name == "LPUSH")   return handle_lpush(cmd);
-    if (cmd.name == "RPUSH")   return handle_rpush(cmd);
-    if (cmd.name == "LPOP")    return handle_lpop(cmd);
-    if (cmd.name == "RPOP")    return handle_rpop(cmd);
-    if (cmd.name == "LRANGE")  return handle_lrange(cmd);
-    if (cmd.name == "LLEN")    return handle_llen(cmd);
-    if (cmd.name == "LINDEX")  return handle_lindex(cmd);
-
-    // Pub/Sub commands
-    if (cmd.name == "SUBSCRIBE")   return handle_subscribe(cmd);
-    if (cmd.name == "UNSUBSCRIBE") return handle_unsubscribe(cmd);
-    if (cmd.name == "PUBLISH")     return handle_publish(cmd);
-
-    // Config & Info commands
-    if (cmd.name == "CONFIG")  return handle_config(cmd);
-    if (cmd.name == "INFO")    return handle_info(cmd);
-
-    return "ERR unknown command '" + cmd.name + "'";
-}
-
-std::string CommandHandler::handle_ping(const Command& cmd) {
-    if (cmd.args.empty()) return "PONG";
-    return cmd.args[0];
-}
-
-std::string CommandHandler::handle_set(const Command& cmd) {
-    if (cmd.args.size() < 2) {
-        return "ERR wrong number of arguments for 'SET' command";
-    }
-
-    db_.set(cmd.args[0], cmd.args[1]);
-
-    // Handle SET key value EX seconds
-    if (cmd.args.size() >= 4) {
-        std::string option = cmd.args[2];
-        std::transform(option.begin(), option.end(), option.begin(),
-                       [](unsigned char c) { return std::toupper(c); });
-
-        if (option == "EX") {
-            try {
-                int seconds = std::stoi(cmd.args[3]);
-                if (seconds <= 0) {
-                    return "ERR invalid expire time in 'SET' command";
-                }
-                db_.expire(cmd.args[0], seconds);
-            } catch (const std::exception&) {
-                return "ERR value is not an integer or out of range";
-            }
+    const auto& key = a[0];
+    if (n == "PUBLISH")
+        return Resp::integer(pubsub_.publish(key, a[1]));
+    if (n == "DEL")
+        return Resp::integer(db_.del(a));
+    if (n == "EXISTS")
+        return Resp::integer(db_.exists(a));
+    if (n == "SET") {
+        int seconds = 0;
+        if (a.size() != 2) {
+            if (a.size() != 4 || upper(a[2]) != "EX")
+                return Resp::error("ERR syntax error");
+            if (!number(a[3], seconds))
+                return bad_integer;
+            if (seconds <= 0)
+                return Resp::error("ERR invalid expire time in 'SET' command");
         }
+        db_.set(key, a[1], seconds);
+        return ok;
     }
-
-    return "OK";
+    if (n == "TTL")
+        return Resp::integer(db_.ttl(key));
+    if (n == "PERSIST")
+        return Resp::integer(db_.persist(key));
+    if (n == "EXPIRE") {
+        int seconds;
+        if (!number(a[1], seconds))
+            return bad_integer;
+        return Resp::integer(seconds <= 0 ? db_.del({key}) : db_.expire(key, seconds));
+    }
+    const auto type = db_.type(key);
+    if (n == "TYPE")
+        return Resp::simple_string(type == KeyType::LIST     ? "list"
+                                   : type == KeyType::STRING ? "string"
+                                                             : "none");
+    if (n == "GET")
+        return type == KeyType::LIST ? wrong_type : bulk(db_.get(key));
+    if (n == "INCR" || n == "DECR" || n == "INCRBY") {
+        int64_t delta = n == "DECR" ? -1 : 1;
+        if (n == "INCRBY" && !number(a[1], delta))
+            return bad_integer;
+        if (type == KeyType::LIST)
+            return wrong_type;
+        auto value = db_.increment(key, delta);
+        return value ? Resp::integer(*value) : bad_integer;
+    }
+    if (type == KeyType::STRING)
+        return wrong_type;
+    if (n == "LPUSH" || n == "RPUSH") {
+        std::vector<std::string> items(a.begin() + 1, a.end());
+        return Resp::integer(n == "LPUSH" ? db_.lpush(key, items) : db_.rpush(key, items));
+    }
+    if (n == "LLEN")
+        return Resp::integer(db_.llen(key));
+    if (n == "LPOP")
+        return bulk(db_.lpop(key));
+    if (n == "RPOP")
+        return bulk(db_.rpop(key));
+    int first, last;
+    if (!number(a[1], first))
+        return bad_integer;
+    if (n == "LINDEX")
+        return bulk(db_.lindex(key, first));
+    if (!number(a[2], last))
+        return bad_integer;
+    return strings(db_.lrange(key, first, last));
 }
 
-std::string CommandHandler::handle_get(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'GET' command";
-    }
-    auto val = db_.get(cmd.args[0]);
-    if (!val.has_value()) {
-        return "(nil)";
-    }
-    return "\"" + val.value() + "\"";
-}
-
-std::string CommandHandler::handle_del(const Command& cmd) {
-    if (cmd.args.empty()) {
-        return "ERR wrong number of arguments for 'DEL' command";
-    }
-    int count = db_.del(cmd.args);
-    return "(integer) " + std::to_string(count);
-}
-
-std::string CommandHandler::handle_exists(const Command& cmd) {
-    if (cmd.args.empty()) {
-        return "ERR wrong number of arguments for 'EXISTS' command";
-    }
-    int count = db_.exists(cmd.args);
-    return "(integer) " + std::to_string(count);
-}
-
-std::string CommandHandler::handle_keys(const Command& cmd) {
-    (void)cmd;
-    auto all_keys = db_.keys();
-    if (all_keys.empty()) return "(empty list)";
-
-    std::ostringstream oss;
-    for (size_t i = 0; i < all_keys.size(); ++i) {
-        oss << (i + 1) << ") \"" << all_keys[i] << "\"";
-        if (i + 1 < all_keys.size()) oss << "\n";
-    }
-    return oss.str();
-}
-
-std::string CommandHandler::handle_dbsize(const Command& cmd) {
-    (void)cmd;
-    return "(integer) " + std::to_string(db_.dbsize());
-}
-
-std::string CommandHandler::handle_flushdb(const Command& cmd) {
-    (void)cmd;
-    db_.flushdb();
-    return "OK";
-}
-
-std::string CommandHandler::handle_expire(const Command& cmd) {
-    if (cmd.args.size() != 2) {
-        return "ERR wrong number of arguments for 'EXPIRE' command";
-    }
-
-    int seconds;
-    try {
-        seconds = std::stoi(cmd.args[1]);
-    } catch (const std::exception&) {
-        return "ERR value is not an integer or out of range";
-    }
-
-    if (seconds <= 0) {
-        return "ERR invalid expire time in 'EXPIRE' command";
-    }
-
-    bool result = db_.expire(cmd.args[0], seconds);
-    return "(integer) " + std::string(result ? "1" : "0");
-}
-
-std::string CommandHandler::handle_ttl(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'TTL' command";
-    }
-    int remaining = db_.ttl(cmd.args[0]);
-    return "(integer) " + std::to_string(remaining);
-}
-
-std::string CommandHandler::handle_persist(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'PERSIST' command";
-    }
-    bool result = db_.persist(cmd.args[0]);
-    return "(integer) " + std::string(result ? "1" : "0");
-}
-
-std::string CommandHandler::handle_save(const Command& cmd) {
-    (void)cmd;
-    bool ok = Persistence::save("dump.mrdb", db_);
-    if (ok) {
-        return "OK";
-    }
-    return "ERR failed to save database";
-}
-
-// ─── List Command Handlers ────────────────────────────────────
-
-std::string CommandHandler::handle_lpush(const Command& cmd) {
-    if (cmd.args.size() < 2) {
-        return "ERR wrong number of arguments for 'LPUSH' command";
-    }
-
-    std::vector<std::string> values(cmd.args.begin() + 1, cmd.args.end());
-    int result = db_.lpush(cmd.args[0], values);
-
-    if (result == -1) {
-        return WRONGTYPE_ERR;
-    }
-
-    return "(integer) " + std::to_string(result);
-}
-
-std::string CommandHandler::handle_rpush(const Command& cmd) {
-    if (cmd.args.size() < 2) {
-        return "ERR wrong number of arguments for 'RPUSH' command";
-    }
-
-    std::vector<std::string> values(cmd.args.begin() + 1, cmd.args.end());
-    int result = db_.rpush(cmd.args[0], values);
-
-    if (result == -1) {
-        return WRONGTYPE_ERR;
-    }
-
-    return "(integer) " + std::to_string(result);
-}
-
-std::string CommandHandler::handle_lpop(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'LPOP' command";
-    }
-
-    auto val = db_.lpop(cmd.args[0]);
-    if (!val.has_value()) {
-        return "(nil)";
-    }
-
-    return "\"" + val.value() + "\"";
-}
-
-std::string CommandHandler::handle_rpop(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'RPOP' command";
-    }
-
-    auto val = db_.rpop(cmd.args[0]);
-    if (!val.has_value()) {
-        return "(nil)";
-    }
-
-    return "\"" + val.value() + "\"";
-}
-
-std::string CommandHandler::handle_lrange(const Command& cmd) {
-    if (cmd.args.size() != 3) {
-        return "ERR wrong number of arguments for 'LRANGE' command";
-    }
-
-    int start, stop;
-    try {
-        start = std::stoi(cmd.args[1]);
-        stop = std::stoi(cmd.args[2]);
-    } catch (const std::exception&) {
-        return "ERR value is not an integer or out of range";
-    }
-
-    auto elements = db_.lrange(cmd.args[0], start, stop);
-
-    if (elements.empty()) {
-        return "(empty list)";
-    }
-
-    std::ostringstream oss;
-    for (size_t i = 0; i < elements.size(); ++i) {
-        oss << (i + 1) << ") \"" << elements[i] << "\"";
-        if (i + 1 < elements.size()) oss << "\n";
-    }
-    return oss.str();
-}
-
-std::string CommandHandler::handle_llen(const Command& cmd) {
-    if (cmd.args.size() != 1) {
-        return "ERR wrong number of arguments for 'LLEN' command";
-    }
-
-    int result = db_.llen(cmd.args[0]);
-
-    if (result == -1) {
-        return WRONGTYPE_ERR;
-    }
-
-    return "(integer) " + std::to_string(result);
-}
-
-std::string CommandHandler::handle_lindex(const Command& cmd) {
-    if (cmd.args.size() != 2) {
-        return "ERR wrong number of arguments for 'LINDEX' command";
-    }
-
-    int index;
-    try {
-        index = std::stoi(cmd.args[1]);
-    } catch (const std::exception&) {
-        return "ERR value is not an integer or out of range";
-    }
-
-    auto val = db_.lindex(cmd.args[0], index);
-    if (!val.has_value()) {
-        return "(nil)";
-    }
-
-    return "\"" + val.value() + "\"";
-}
-
-// ─── Pub/Sub Command Handlers ────────────────────────────────
-
-std::string CommandHandler::handle_subscribe(const Command& cmd) {
-    if (cmd.args.empty()) {
-        return "ERR wrong number of arguments for 'SUBSCRIBE' command";
-    }
-
-    auto results = pubsub_.subscribe(client_fd_, cmd.args);
-
-    std::ostringstream oss;
-    for (size_t i = 0; i < results.size(); ++i) {
-        oss << "subscribe " << results[i].first << " " << results[i].second;
-        if (i + 1 < results.size()) oss << "\n";
-    }
-    return oss.str();
-}
-
-std::string CommandHandler::handle_unsubscribe(const Command& cmd) {
-    auto results = pubsub_.unsubscribe(client_fd_, cmd.args);
-
-    std::ostringstream oss;
-    for (size_t i = 0; i < results.size(); ++i) {
-        oss << "unsubscribe " << results[i].first << " " << results[i].second;
-        if (i + 1 < results.size()) oss << "\n";
-    }
-    return oss.str();
-}
-
-std::string CommandHandler::handle_publish(const Command& cmd) {
-    if (cmd.args.size() != 2) {
-        return "ERR wrong number of arguments for 'PUBLISH' command";
-    }
-
-    int receivers = pubsub_.publish(cmd.args[0], cmd.args[1]);
-    return "(integer) " + std::to_string(receivers);
-}
-
-// ─── Transaction Command Handlers ────────────────────────────
-
-std::string CommandHandler::handle_multi(const Command& cmd) {
-    (void)cmd;
-    if (in_multi_) {
-        return "ERR MULTI calls can not be nested";
-    }
-    in_multi_ = true;
-    tx_queue_.clear();
-    return "OK";
-}
-
-std::string CommandHandler::handle_exec(const Command& cmd) {
-    (void)cmd;
-    if (!in_multi_) {
-        return "ERR EXEC without MULTI";
-    }
-
-    // Check if any watched keys were modified
-    if (!watched_keys_.empty() && watched_keys_modified()) {
-        // Transaction aborted due to WATCH — clear state
-        in_multi_ = false;
-        tx_queue_.clear();
-        watched_keys_.clear();
-        watch_snapshots_.clear();
-        watch_dirty_ = false;
-        return "(nil)";  // Redis returns nil array when WATCH fails
-    }
-
-    // Execute all queued commands atomically
-    // In our single-threaded event loop, this is naturally atomic
-    // (no other client can interleave commands).
-    std::ostringstream oss;
-    for (size_t i = 0; i < tx_queue_.size(); ++i) {
-        std::string result = execute_single(tx_queue_[i]);
-        oss << (i + 1) << ") " << result;
-        if (i + 1 < tx_queue_.size()) oss << "\n";
-    }
-
-    // Clear transaction state
-    std::string response = tx_queue_.empty() ? "(empty list)" : oss.str();
-    in_multi_ = false;
-    tx_queue_.clear();
-    watched_keys_.clear();
-    watch_snapshots_.clear();
-    watch_dirty_ = false;
-
-    return response;
-}
-
-std::string CommandHandler::handle_discard(const Command& cmd) {
-    (void)cmd;
-    if (!in_multi_) {
-        return "ERR DISCARD without MULTI";
-    }
-
-    in_multi_ = false;
-    tx_queue_.clear();
-    // Note: DISCARD does NOT clear watches (same as Redis)
-    return "OK";
-}
-
-std::string CommandHandler::handle_watch(const Command& cmd) {
-    if (cmd.args.empty()) {
-        return "ERR wrong number of arguments for 'WATCH' command";
-    }
-    if (in_multi_) {
-        return "ERR WATCH inside MULTI is not allowed";
-    }
-
-    // Snapshot the current state of each watched key
-    for (const auto& key : cmd.args) {
-        watched_keys_.push_back(key);
-
-        WatchedKeySnapshot snap;
-        snap.key = key;
-        auto val = db_.get(key);
-        if (val.has_value()) {
-            snap.existed = true;
-            snap.string_value = val.value();
-            snap.list_size = -1;  // Not a list
-        } else {
-            // Check if it's a list
-            int llen = db_.llen(key);
-            if (llen >= 0) {
-                snap.existed = true;
-                snap.string_value = std::nullopt;
-                snap.list_size = llen;
-            } else {
-                snap.existed = false;
-                snap.string_value = std::nullopt;
-                snap.list_size = -1;
-            }
-        }
-        watch_snapshots_.push_back(snap);
-    }
-
-    return "OK";
-}
-
-bool CommandHandler::watched_keys_modified() {
-    for (const auto& snap : watch_snapshots_) {
-        auto val = db_.get(snap.key);
-        if (snap.existed) {
-            if (snap.string_value.has_value()) {
-                // Was a string — check if value changed
-                if (!val.has_value() || val.value() != snap.string_value.value()) {
-                    return true;
-                }
-            } else if (snap.list_size >= 0) {
-                // Was a list — check if size changed or no longer exists
-                int llen = db_.llen(snap.key);
-                if (llen != snap.list_size) {
-                    return true;
-                }
-            }
-        } else {
-            // Key didn't exist — check if it now exists
-            if (val.has_value() || db_.llen(snap.key) >= 0) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// ─── Config & Info Command Handlers ──────────────────────────
-
-std::string CommandHandler::handle_config(const Command& cmd) {
-    if (cmd.args.empty()) {
-        return "ERR wrong number of arguments for 'CONFIG' command";
-    }
-
-    std::string subcmd = cmd.args[0];
-    std::transform(subcmd.begin(), subcmd.end(), subcmd.begin(),
-                   [](unsigned char c) { return std::toupper(c); });
-
-    if (subcmd == "GET") {
-        if (cmd.args.size() != 2) {
-            return "ERR wrong number of arguments for 'CONFIG GET' command";
-        }
-        // For now, return known config keys
-        // In a full implementation, this would query the Config object
-        std::string param = cmd.args[1];
-        if (param == "save" || param == "port" || param == "bind" ||
-            param == "requirepass" || param == "loglevel" || param == "maxmemory") {
-            return "1) \"" + param + "\"\n2) \"\"";
-        }
-        return "(empty list)";
-    }
-
-    if (subcmd == "SET") {
-        if (cmd.args.size() != 3) {
-            return "ERR wrong number of arguments for 'CONFIG SET' command";
-        }
-        // Runtime config changes
-        return "OK";
-    }
-
-    return "ERR Unknown subcommand '" + subcmd + "'";
-}
-
-std::string CommandHandler::handle_info(const Command& cmd) {
-    (void)cmd;
-
-    std::ostringstream oss;
-
-    // Server section
-    oss << "# Server\n";
-    oss << "myredis_version:1.0.0\n";
-    oss << "tcp_port:6399\n";
-
+std::string CommandHandler::info() {
+    std::ostringstream out;
+    out << "# Server\r\nmyredis_version:2.0.0\r\n";
     if (server_) {
-        auto now = std::chrono::steady_clock::now();
-        auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
-            now - server_->start_time()).count();
-        oss << "uptime_in_seconds:" << uptime << "\n";
-        oss << "uptime_in_days:" << (uptime / 86400) << "\n";
-
-        // Clients section
-        oss << "\n# Clients\n";
-        oss << "connected_clients:" << server_->client_count() << "\n";
+        auto elapsed = std::chrono::steady_clock::now() - server_->start_time();
+        out << "tcp_port:" << server_->port() << "\r\nuptime_in_seconds:"
+            << std::chrono::duration_cast<std::chrono::seconds>(elapsed).count()
+            << "\r\nconnected_clients:" << server_->client_count()
+            << "\r\ntotal_commands_processed:" << server_->processed() << "\r\n";
     }
-
-    // Keyspace section
-    oss << "\n# Keyspace\n";
-    oss << "db0:keys=" << db_.dbsize() << "\n";
-
-    return oss.str();
+    out << "# Keyspace\r\ndb0:keys=" << db_.dbsize() << "\r\n";
+    return Resp::bulk_string(out.str());
 }
-
 } // namespace myredis

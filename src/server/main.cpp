@@ -1,127 +1,97 @@
-///
-/// myredis-server — Entry point
-///
-/// Starts the in-memory database and TCP server.
-/// Accepts connections on port 6399 (or a custom port via command line).
-///
-/// Usage:
-///   ./myredis-server                    # Listen on port 6399
-///   ./myredis-server 7000               # Listen on port 7000
-///   ./myredis-server --config myredis.conf  # Load config file
-///
-
 #include "networking/server.h"
-#include "database/database.h"
-#include "persistence/persistence.h"
 #include "config/config.h"
-#include "platform/platform.h"
-
-#include <iostream>
-#include <csignal>
-#include <atomic>
+#include "persistence/persistence.h"
+#include <charconv>
 #include <cstdlib>
-#include <cstring>
+#include <filesystem>
+#include <iostream>
 
-// Global server pointer for signal handler access
-static myredis::Server* g_server = nullptr;
-
-void signal_handler(int sig) {
-    std::cout << "\n[myredis] Received signal " << sig
-              << ", shutting down..." << std::endl;
-    if (g_server) {
-        g_server->stop();
-    }
+namespace {
+volatile std::sig_atomic_t stopping = 0;
+void stop(int) {
+    stopping = 1;
 }
 
-int main(int argc, char* argv[]) {
-    // ── Initialize platform (WSAStartup on Windows, SIGPIPE on Linux) ──
-    if (!myredis::platform::init()) {
-        std::cerr << "ERROR: Failed to initialize networking." << std::endl;
+int parse_int(const std::string& s) {
+    int n;
+    auto end = s.data() + s.size();
+    auto result = std::from_chars(s.data(), end, n);
+    return result.ec == std::errc{} && result.ptr == end ? n : -1;
+}
+
+int run(int argc, char** argv) {
+    myredis::Config config;
+    bool sandbox = false;
+    std::string override_port;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--sandbox")
+            sandbox = true;
+        else if (arg == "--config") {
+            if (++i >= argc || !config.load_file(argv[i])) {
+                std::cerr << "Cannot read configuration\n";
+                return 1;
+            }
+        } else if (arg == "--help") {
+            std::cout << "myredis-server [port] [--config path] [--sandbox]\n";
+            return 0;
+        } else if (!override_port.empty() || arg.empty())
+            return 1;
+        else
+            override_port = arg;
+    }
+    auto port = parse_int(override_port.empty() ? config.get("port") : override_port);
+    auto interval = sandbox ? 0 : parse_int(config.get("save"));
+    auto host = sandbox ? "127.0.0.1" : config.bind_addr();
+    auto password = config.password();
+    if (const auto* env = std::getenv("MYREDIS_PASSWORD")) {
+        if (!*env) {
+            std::cerr << "Empty MYREDIS_PASSWORD\n";
+            return 1;
+        }
+        password = env;
+    }
+    if (port < 1 || port > 65535 || interval < 0) {
+        std::cerr << "Invalid port or save interval\n";
         return 1;
     }
-
-    // ── Load configuration ───────────────────────────────────
-    myredis::Config config;
-
-    // Check for --config flag
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-            if (config.load_file(argv[i + 1])) {
-                std::cout << "  Config:   loaded " << argv[i + 1] << std::endl;
-            } else {
-                std::cerr << "  Config:   failed to load " << argv[i + 1] << std::endl;
-            }
-            ++i;  // Skip the filename
-        }
+    if (host != "127.0.0.1" && password.empty()) {
+        std::cerr << "Set MYREDIS_PASSWORD for a non-loopback bind\n";
+        return 1;
     }
-
-    // ── Startup banner ──────────────────────────────────────
-    std::cout << std::endl;
-    std::cout << "  ╔══════════════════════════════════════╗" << std::endl;
-    std::cout << "  ║           M y R e d i s              ║" << std::endl;
-    std::cout << "  ║     In-Memory Database Server        ║" << std::endl;
-    std::cout << "  ╚══════════════════════════════════════╝" << std::endl;
-    std::cout << std::endl;
-    std::cout << "  Version:  1.0.0" << std::endl;
-    std::cout << "  PID:      " << platform_getpid() << std::endl;
-
-    // Parse optional port argument (overrides config)
-    int port = config.port();
-    std::string bind_addr = config.bind_addr();
-
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--config") == 0) {
-            ++i;  // Skip config filename
-            continue;
-        }
-        // Treat bare number as port
-        int p = std::atoi(argv[i]);
-        if (p > 0 && p <= 65535) {
-            port = p;
-        }
-    }
-
-    std::cout << "  Port:     " << port << std::endl;
-    std::cout << "  Mode:     event loop (single-threaded)" << std::endl;
-    if (!config.password().empty()) {
-        std::cout << "  Auth:     password required" << std::endl;
-    }
-    std::cout << std::endl;
-
-    // Set up signal handlers for graceful shutdown (Ctrl+C)
-    signal(SIGINT, signal_handler);
-#ifndef _WIN32
-    signal(SIGTERM, signal_handler);
-#endif
-
-    // Create the shared database
+    std::signal(SIGINT, stop);
+    std::signal(SIGTERM, stop);
     myredis::Database db;
-
-    // ── Load persisted data (if any) ──────────────────────
-    if (myredis::Persistence::load("dump.mrdb", db)) {
-        std::cout << "  Persistence: loaded dump.mrdb" << std::endl;
-    } else {
-        std::cout << "  Persistence: no dump file found, starting empty" << std::endl;
+    if (!sandbox && std::filesystem::exists("dump.mrdb") &&
+        !myredis::Persistence::load("dump.mrdb", db)) {
+        std::cerr << "Refusing to overwrite unreadable snapshot\n";
+        return 1;
     }
-    std::cout << std::endl;
-
-    // Create and start the server
-    myredis::Server server(bind_addr, port, db);
-    g_server = &server;
-
-    // Configure authentication
-    if (!config.password().empty()) {
-        server.set_password(config.password());
+    myredis::Server server(host, port, db, sandbox, interval);
+    server.set_password(password);
+    if (!sandbox)
+        db.start_expiry_thread();
+    if (!server.start(stopping)) {
+        std::cerr << "Server failed on " << host << ":" << port << " "
+                  << myredis::platform::last_error() << "\n";
+        return 1;
     }
-
-    // Start the background expiry thread (cleans up expired keys)
-    db.start_expiry_thread();
-
-    server.start();  // Blocks until shutdown
-
-    // ── Cleanup ──
     db.stop_expiry_thread();
-    myredis::platform::cleanup();
-    std::cout << "[myredis] Server stopped." << std::endl;
+    if (interval && !myredis::Persistence::save("dump.mrdb", db))
+        return 1;
     return 0;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (!myredis::platform::init())
+        return 1;
+    int result = 1;
+    try {
+        result = run(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+    }
+    myredis::platform::cleanup();
+    return result;
 }

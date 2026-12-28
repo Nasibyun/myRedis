@@ -3,8 +3,7 @@
 /// database.h — Thread-safe in-memory key-value store with TTL support
 ///
 /// Uses std::unordered_map for O(1) average-case GET/SET/DEL.
-/// Protected by std::shared_mutex to allow concurrent reads
-/// while serializing writes.
+/// Lazy expiry can delete keys, so normal reads also acquire the write lock.
 ///
 /// Supports two value types:
 ///   - Strings: stored in store_ (SET/GET)
@@ -19,6 +18,7 @@
 ///
 
 #include <string>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 #include <deque>
@@ -38,31 +38,38 @@ struct DatabaseSnapshot;
 /// The type of value stored under a key.
 /// Used for type checking — you can't GET a list or LPUSH a string.
 enum class KeyType {
-    NONE,    // Key does not exist
-    STRING,  // Key holds a string value (store_)
-    LIST     // Key holds a list value (list_store_)
+    NONE,   // Key does not exist
+    STRING, // Key holds a string value (store_)
+    LIST    // Key holds a list value (list_store_)
 };
 
 class Database {
-public:
+  public:
     Database();
     ~Database();
 
     // ─── Type Checking ─────────────────────────────────────────
 
     /// Returns the type of a key (NONE, STRING, or LIST).
-    /// Does NOT perform lazy expiry — caller should check expiry separately.
-    /// Does NOT lock — caller must hold a lock.
-    KeyType key_type_unlocked(const std::string& key) const;
+    /// Expired keys are removed before looking up the type.
+    KeyType type(const std::string& key);
+
+    // Only actively watched keys need revision counters.
+    uint64_t watch(const std::string& key);
+    void unwatch(const std::string& key);
+    bool changed(const std::string& key, uint64_t revision);
 
     // ─── Core Commands ─────────────────────────────────────────
 
     /// SET key value — store a key-value pair (overwrites if exists)
     /// Also clears any existing TTL on the key (same behavior as Redis).
-    void set(const std::string& key, const std::string& value);
+    void set(const std::string& key, const std::string& value, int seconds = 0);
 
     /// GET key — returns the value, or nullopt if key doesn't exist (or is expired)
     std::optional<std::string> get(const std::string& key);
+
+    /// Add a signed delta, preserving expiry. Refuse invalid integers and overflow.
+    std::optional<int64_t> increment(const std::string& key, int64_t delta);
 
     /// DEL key [key ...] — delete one or more keys, returns count deleted
     int del(const std::vector<std::string>& keys);
@@ -147,10 +154,18 @@ public:
     /// Replace the entire database with a snapshot (used by Persistence::load).
     void load_snapshot(const DatabaseSnapshot& snapshot);
 
-private:
+  private:
     // shared_mutex allows multiple concurrent readers (shared_lock)
     // but only one writer at a time (unique_lock).
     // 'mutable' lets us lock the mutex even in const methods (like get).
+    struct Revision {
+        size_t listeners = 0;
+        uint64_t value = 0;
+    };
+    std::unordered_map<std::string, Revision> revisions_;
+    void touch(const std::string& key);
+    KeyType key_type_unlocked(const std::string& key) const;
+
     mutable std::shared_mutex mutex_;
 
     // The actual data store for string values.
@@ -171,8 +186,8 @@ private:
     // ─── Background expiry thread ──────────────────────────────
     std::thread expiry_thread_;
     std::atomic<bool> expiry_running_{false};
-    std::mutex expiry_cv_mutex_;             // protects the condition variable
-    std::condition_variable expiry_cv_;       // used to wake the thread for shutdown
+    std::mutex expiry_cv_mutex_;        // protects the condition variable
+    std::condition_variable expiry_cv_; // used to wake the thread for shutdown
 
     /// The background expiry loop. Wakes every 100ms, samples keys
     /// from the expiry map, and deletes any that have passed their deadline.

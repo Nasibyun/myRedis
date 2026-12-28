@@ -30,32 +30,33 @@
 #include <set>
 #include <vector>
 #include <mutex>
+#include <functional>
 
 namespace myredis {
 
 class PubSubManager {
-public:
+  public:
     PubSubManager() = default;
 
     /// Subscribe a client socket to one or more channels.
     /// Returns a vector of (channel_name, subscriber_count) pairs for
     /// each channel subscribed — used to build the response messages.
-    std::vector<std::pair<std::string, int>> subscribe(
-        socket_t client_fd,
-        const std::vector<std::string>& channels);
+    std::vector<std::pair<std::string, int>> subscribe(socket_t client_fd,
+                                                       const std::vector<std::string>& channels);
 
     /// Unsubscribe a client socket from the given channels.
     /// If channels is empty, unsubscribes from ALL channels.
     /// Returns a vector of (channel_name, remaining_sub_count) pairs.
     /// remaining_sub_count is how many channels this client is STILL subscribed to.
-    std::vector<std::pair<std::string, int>> unsubscribe(
-        socket_t client_fd,
-        const std::vector<std::string>& channels);
+    std::vector<std::pair<std::string, int>> unsubscribe(socket_t client_fd,
+                                                         const std::vector<std::string>& channels);
 
     /// Publish a message to a channel.
     /// Sends the message to all subscribers of that channel.
     /// Returns the number of clients that received the message.
     int publish(const std::string& channel, const std::string& message);
+    using Sender = std::function<bool(socket_t, const std::string&)>;
+    void set_sender(Sender sender) { sender_ = std::move(sender); }
 
     /// Check if a client is currently in subscription mode.
     /// A client is in subscription mode if it is subscribed to at least one channel.
@@ -71,7 +72,8 @@ public:
     /// Get the total number of subscriptions across all clients.
     size_t total_subscription_count() const;
 
-private:
+  private:
+    Sender sender_;
     mutable std::mutex mutex_;
 
     // Channel → set of subscriber sockets

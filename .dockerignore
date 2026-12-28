@@ -1,0 +1,10 @@
+**
+!CMakeLists.txt
+!include/
+!include/**
+!src/
+!src/**
+!web/
+!web/**
+!deploy/
+!deploy/database.conf

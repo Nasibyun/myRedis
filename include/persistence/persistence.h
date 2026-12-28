@@ -5,8 +5,8 @@
 /// Serializes the entire database to a binary file (dump.mrdb)
 /// and deserializes it back on startup.
 ///
-/// File format (v1 — strings only):
-///   [9 bytes]  Magic header: "MYREDIS01"
+/// File format (v2 — strings and lists):
+///   [9 bytes]  Magic header: "MYREDIS02"
 ///   [4 bytes]  Entry count (uint32, big-endian)
 ///   For each entry:
 ///     [1 byte]   Type tag (0x00 = string, 0x01 = list)
@@ -22,7 +22,7 @@
 ///         [4 bytes]  Element length (uint32, big-endian)
 ///         [N bytes]  Element data
 ///     --- if has_ttl: ---
-///       [8 bytes]  TTL remaining in milliseconds (int64, big-endian)
+///       [8 bytes]  Expiry Unix time in milliseconds (int64, big-endian)
 ///   [4 bytes]  CRC32 checksum of all preceding bytes
 ///
 
@@ -44,7 +44,7 @@ struct DatabaseSnapshot {
 
 class Persistence {
 public:
-    static constexpr const char* MAGIC = "MYREDIS01";
+    static constexpr const char* MAGIC = "MYREDIS02";
     static constexpr size_t MAGIC_LEN = 9;
     static constexpr uint8_t TYPE_STRING = 0x00;
     static constexpr uint8_t TYPE_LIST   = 0x01;

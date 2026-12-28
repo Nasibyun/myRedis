@@ -1,3 +1,5 @@
+> **Historical notes.** The current release uses RESP2, a select event loop, per-connection transactions and version 2 snapshots. Earlier entries document superseded designs. See the [current architecture](../README.md#how-it-works).
+
 # MyRedis — Design Decisions Log
 
 This document records important architectural and design decisions made during development.

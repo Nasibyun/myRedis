@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>myRedis · Database playground</title>
+    <meta
+      name="description"
+      content="Run commands against a Redis-inspired C++17 engine. Inspect keys, watch expirations and explore the RESP2 wire protocol."
+    />
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav class="wrap">
+        <a class="logo" href="/"><img src="/mark.svg" alt="" width="34" height="34" />myRedis</a>
+        <span class="navitem selected"><i data-icon="terminal"></i>Playground</span>
+        <button id="guide" class="navitem"><i data-icon="book"></i>Commands</button>
+        <a
+          class="github"
+          aria-label="GitHub repository"
+          href="https://github.com/Nasibyun/myRedis"
+          target="_blank"
+          rel="noopener noreferrer"
+          ><i data-icon="code"></i><span>GitHub</span><i data-icon="arrow"></i
+        ></a>
+      </nav>
+    </header>
+    <main class="wrap">
+      <section class="heading">
+        <div>
+          <h1>Database playground</h1>
+          <p>Run commands on a C++17 in-memory database in your own temporary session.</p>
+        </div>
+        <div class="actions">
+          <span id="status" class="status">Connecting</span
+          ><button class="btn" id="reset"><i data-icon="reset"></i>Reset demo</button>
+        </div>
+      </section>
+      <div class="work">
+        <section class="console panel">
+          <div class="bar">
+            <h2><i data-icon="terminal"></i>Console</h2>
+            <span class="proto" id="proto" title="Server-side round trip for the last command batch"
+              >RESP2</span
+            >
+            <div class="spacer"></div>
+            <button class="icon" title="Clear console" aria-label="Clear console" id="clear">
+              <i data-icon="clear"></i>
+            </button>
+            <button class="icon" title="Expand console" aria-label="Expand console" id="expand">
+              <i data-icon="expand"></i>
+            </button>
+          </div>
+          <div id="log" role="log" aria-label="Command history"></div>
+          <div class="entry">
+            <b>›</b
+            ><textarea
+              rows="1"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              id="input"
+              aria-label="Enter command"
+              placeholder="Try INCR page:views"
+              maxlength="4096"
+            ></textarea>
+            <button class="run" id="run" disabled>Run <i data-icon="enter"></i></button>
+          </div>
+          <div class="tips">
+            <span>↑ ↓ &nbsp;History</span><span>Shift + Enter &nbsp;New line</span
+            ><button id="wire"><i data-icon="braces"></i>View protocol</button>
+          </div>
+        </section>
+        <section class="explorer panel">
+          <div class="bar">
+            <h2><i data-icon="db"></i>Key explorer</h2>
+            <span id="count">0</span>
+            <div class="spacer"></div>
+            <button id="add"><i data-icon="plus"></i>Add key</button>
+          </div>
+          <label class="search"
+            ><i data-icon="search"></i
+            ><input type="search" id="filter" placeholder="Filter keys" aria-label="Filter keys"
+          /></label>
+          <div class="cols"><span>Key</span><span>Type</span><span>TTL</span><span></span></div>
+          <div id="keys"></div>
+          <div class="summary">
+            <span id="types">Waiting for engine</span
+            ><button id="refresh" title="Refresh keys" aria-label="Refresh keys">
+              <i data-icon="refresh"></i>
+            </button>
+          </div>
+        </section>
+      </div>
+      <div class="examplesHead">
+        <h2>Try an example</h2>
+        <span>Run a sequence in your console</span>
+      </div>
+      <div id="examples"></div>
+      <footer>
+        <span>myRedis &nbsp; / &nbsp; v2.0.0</span
+        ><span>Sessions expire after 20 minutes of inactivity.</span>
+      </footer>
+    </main>
+    <dialog id="dialog">
+      <div class="bar">
+        <h2 id="dialogTitle"></h2>
+        <div class="spacer"></div>
+        <button aria-label="Close" id="close"><i data-icon="close"></i></button>
+      </div>
+      <div id="content"></div>
+    </dialog>
+  </body>
+</html>

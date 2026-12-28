@@ -1,24 +1,14 @@
-cmake_minimum_required(VERSION 3.10)
-project(myredis VERSION 1.0.0 LANGUAGES CXX)
-
-# ─── C++ Standard ───────────────────────────────────────────────
+cmake_minimum_required(VERSION 3.16)
+project(myredis VERSION 2.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
-# ─── Build Type ─────────────────────────────────────────────────
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Debug)
-endif()
-
-# ─── Compiler Warnings ─────────────────────────────────────────
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+if(MSVC)
+    add_compile_options(/utf-8 /W4)
+else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-# ─── Core Library ───────────────────────────────────────────────
-# All shared components compiled into a static library.
-# Both the server and client link against this.
 add_library(myredis_core STATIC
     src/database/database.cpp
     src/parser/parser.cpp
@@ -31,57 +21,43 @@ add_library(myredis_core STATIC
     src/config/config.cpp
     src/resp/resp.cpp
 )
-
 target_include_directories(myredis_core PUBLIC include)
-
-# ─── Platform-specific linking ──────────────────────────────────
+find_package(Threads REQUIRED)
+target_link_libraries(myredis_core PUBLIC Threads::Threads)
 if(WIN32)
-    # Winsock2 for socket API on Windows
     target_link_libraries(myredis_core PUBLIC ws2_32)
-else()
-    # pthreads for std::thread and std::mutex support on Linux/macOS
-    find_package(Threads REQUIRED)
-    target_link_libraries(myredis_core PUBLIC Threads::Threads)
+    target_compile_definitions(myredis_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+add_executable(myredis-server src/server/main.cpp)
+add_executable(myredis-cli src/client/main.cpp)
+target_link_libraries(myredis-server PRIVATE myredis_core)
+target_link_libraries(myredis-cli PRIVATE myredis_core)
+install(TARGETS myredis-server myredis-cli RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(name database parser protocol persistence pubsub transactions config resp)
+        add_executable(test_${name} tests/test_${name}.cpp)
+        target_link_libraries(test_${name} PRIVATE myredis_core)
+        # The original tests use assert(), including calls with side effects.
+        if(MSVC)
+            target_compile_options(test_${name} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_${name} PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME ${name} COMMAND test_${name})
+    endforeach()
 endif()
 
-# ─── Executables ────────────────────────────────────────────────
-add_executable(test_server src/server/main.cpp)
-target_link_libraries(test_server PRIVATE myredis_core)
-
-add_executable(test_client src/client/main.cpp)
-target_link_libraries(test_client PRIVATE myredis_core)
-
-# ─── Tests ──────────────────────────────────────────────────────
-enable_testing()
-
-add_executable(test_database tests/test_database.cpp)
-target_link_libraries(test_database PRIVATE myredis_core)
-add_test(NAME DatabaseTest COMMAND test_database)
-
-add_executable(test_parser tests/test_parser.cpp)
-target_link_libraries(test_parser PRIVATE myredis_core)
-add_test(NAME ParserTest COMMAND test_parser)
-
-add_executable(test_protocol tests/test_protocol.cpp)
-target_link_libraries(test_protocol PRIVATE myredis_core)
-add_test(NAME ProtocolTest COMMAND test_protocol)
-
-add_executable(test_persistence tests/test_persistence.cpp)
-target_link_libraries(test_persistence PRIVATE myredis_core)
-add_test(NAME PersistenceTest COMMAND test_persistence)
-
-add_executable(test_pubsub tests/test_pubsub.cpp)
-target_link_libraries(test_pubsub PRIVATE myredis_core)
-add_test(NAME PubSubTest COMMAND test_pubsub)
-
-add_executable(test_transactions tests/test_transactions.cpp)
-target_link_libraries(test_transactions PRIVATE myredis_core)
-add_test(NAME TransactionTest COMMAND test_transactions)
-
-add_executable(test_config tests/test_config.cpp)
-target_link_libraries(test_config PRIVATE myredis_core)
-add_test(NAME ConfigTest COMMAND test_config)
-
-add_executable(test_resp tests/test_resp.cpp)
-target_link_libraries(test_resp PRIVATE myredis_core)
-add_test(NAME RespTest COMMAND test_resp)
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    find_program(NODE_EXECUTABLE node)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME tcp_integration COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:myredis-server> tcp)
+        if(NODE_EXECUTABLE)
+            add_test(NAME web_integration COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:myredis-server> web ${NODE_EXECUTABLE})
+        endif()
+    endif()
+endif()

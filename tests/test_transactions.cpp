@@ -31,18 +31,18 @@ void test_multi_exec_basic() {
 
     // MULTI starts a transaction
     std::string result = handler.execute(make_cmd("MULTI"));
-    assert(result == "OK");
+    assert(result == "+OK\r\n");
     assert(handler.in_transaction());
 
     // Commands are queued, not executed
     result = handler.execute(make_cmd("SET", {"name", "Nasib"}));
-    assert(result == "QUEUED");
+    assert(result == "+QUEUED\r\n");
 
     result = handler.execute(make_cmd("SET", {"age", "25"}));
-    assert(result == "QUEUED");
+    assert(result == "+QUEUED\r\n");
 
     result = handler.execute(make_cmd("GET", {"name"}));
-    assert(result == "QUEUED");
+    assert(result == "+QUEUED\r\n");
 
     // During transaction, the values are NOT yet in the database
     auto val = db.get("name");
@@ -54,7 +54,7 @@ void test_multi_exec_basic() {
 
     // Check the response contains results for all 3 commands
     assert(result.find("OK") != std::string::npos);
-    assert(result.find("\"Nasib\"") != std::string::npos);
+    assert(result.find("$5\r\nNasib\r\n") != std::string::npos);
 
     // Now the values should be in the database
     val = db.get("name");
@@ -75,7 +75,7 @@ void test_multi_exec_empty() {
 
     handler.execute(make_cmd("MULTI"));
     std::string result = handler.execute(make_cmd("EXEC"));
-    assert(result == "(empty list)");
+    assert(result == "*0\r\n");
     assert(!handler.in_transaction());
 
     std::cout << "  PASS: test_multi_exec_empty" << std::endl;
@@ -88,7 +88,7 @@ void test_multi_nested() {
 
     handler.execute(make_cmd("MULTI"));
     std::string result = handler.execute(make_cmd("MULTI"));
-    assert(result == "ERR MULTI calls can not be nested");
+    assert(result == "-ERR MULTI calls can not be nested\r\n");
 
     std::cout << "  PASS: test_multi_nested" << std::endl;
 }
@@ -99,7 +99,7 @@ void test_exec_without_multi() {
     myredis::CommandHandler handler(db, pubsub, 100);
 
     std::string result = handler.execute(make_cmd("EXEC"));
-    assert(result == "ERR EXEC without MULTI");
+    assert(result == "-ERR EXEC without MULTI\r\n");
 
     std::cout << "  PASS: test_exec_without_multi" << std::endl;
 }
@@ -116,7 +116,7 @@ void test_discard() {
     handler.execute(make_cmd("SET", {"key2", "val2"}));
 
     std::string result = handler.execute(make_cmd("DISCARD"));
-    assert(result == "OK");
+    assert(result == "+OK\r\n");
     assert(!handler.in_transaction());
 
     // Commands should NOT have been executed
@@ -132,7 +132,7 @@ void test_discard_without_multi() {
     myredis::CommandHandler handler(db, pubsub, 100);
 
     std::string result = handler.execute(make_cmd("DISCARD"));
-    assert(result == "ERR DISCARD without MULTI");
+    assert(result == "-ERR DISCARD without MULTI\r\n");
 
     std::cout << "  PASS: test_discard_without_multi" << std::endl;
 }
@@ -148,7 +148,7 @@ void test_watch_no_modification() {
 
     // Watch a key
     std::string result = handler.execute(make_cmd("WATCH", {"counter"}));
-    assert(result == "OK");
+    assert(result == "+OK\r\n");
 
     // Start transaction
     handler.execute(make_cmd("MULTI"));
@@ -185,7 +185,7 @@ void test_watch_with_modification() {
 
     // EXEC should fail because watched key was modified
     std::string result = handler.execute(make_cmd("EXEC"));
-    assert(result == "(nil)");
+    assert(result == "*-1\r\n");
 
     // Value should remain as "99" (the modification by the other client)
     auto val = db.get("counter");
@@ -211,7 +211,7 @@ void test_watch_key_created() {
 
     // EXEC should fail
     std::string result = handler.execute(make_cmd("EXEC"));
-    assert(result == "(nil)");
+    assert(result == "*-1\r\n");
 
     std::cout << "  PASS: test_watch_key_created" << std::endl;
 }
@@ -232,7 +232,7 @@ void test_watch_key_deleted() {
     handler.execute(make_cmd("SET", {"ephemeral", "back"}));
 
     std::string result = handler.execute(make_cmd("EXEC"));
-    assert(result == "(nil)");
+    assert(result == "*-1\r\n");
 
     std::cout << "  PASS: test_watch_key_deleted" << std::endl;
 }
@@ -244,7 +244,7 @@ void test_watch_inside_multi() {
 
     handler.execute(make_cmd("MULTI"));
     std::string result = handler.execute(make_cmd("WATCH", {"key"}));
-    assert(result == "ERR WATCH inside MULTI is not allowed");
+    assert(result == "-ERR WATCH inside MULTI is not allowed\r\n");
 
     std::cout << "  PASS: test_watch_inside_multi" << std::endl;
 }
@@ -255,7 +255,7 @@ void test_watch_no_args() {
     myredis::CommandHandler handler(db, pubsub, 100);
 
     std::string result = handler.execute(make_cmd("WATCH"));
-    assert(result == "ERR wrong number of arguments for 'WATCH' command");
+    assert(result == "-ERR wrong number of arguments for 'WATCH' command\r\n");
 
     std::cout << "  PASS: test_watch_no_args" << std::endl;
 }
@@ -275,8 +275,8 @@ void test_multi_with_list_commands() {
     std::string result = handler.execute(make_cmd("EXEC"));
 
     // Should contain results for all 3 commands
-    assert(result.find("(integer) 3") != std::string::npos);
-    assert(result.find("\"a\"") != std::string::npos);
+    assert(result.find(":3\r\n") != std::string::npos);
+    assert(result.find("$1\r\na\r\n") != std::string::npos);
 
     // Verify final state
     auto val = db.lpop("tasks");

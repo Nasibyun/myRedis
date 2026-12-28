@@ -3,11 +3,11 @@
 /// config.h — Server configuration manager
 ///
 /// Loads settings from a myredis.conf file on startup and provides
-/// runtime CONFIG GET / CONFIG SET support.
+/// read-only CONFIG GET support.
 ///
 /// Config file format (key-value pairs, one per line):
 ///   port 6399
-///   bind 0.0.0.0
+///   bind 127.0.0.1
 ///   requirepass mysecretpassword
 ///   save 300
 ///   loglevel notice
@@ -38,7 +38,7 @@ public:
     /// Get the port (default: 6399)
     int port() const;
 
-    /// Get the bind address (default: "0.0.0.0")
+    /// Get the bind address (default: "127.0.0.1")
     std::string bind_addr() const;
 
     /// Get the password (empty = no auth required)

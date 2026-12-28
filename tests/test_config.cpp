@@ -12,7 +12,7 @@ void test_default_values() {
     myredis::Config config;
 
     assert(config.port() == 6399);
-    assert(config.bind_addr() == "0.0.0.0");
+    assert(config.bind_addr() == "127.0.0.1");
     assert(config.password().empty());
     assert(config.save_interval() == 0);
 

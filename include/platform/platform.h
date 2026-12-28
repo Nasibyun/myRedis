@@ -32,6 +32,10 @@
     constexpr socket_t INVALID_SOCKET_VAL = INVALID_SOCKET;
 
     #include <process.h>    // _getpid()
+    #ifdef _MSC_VER
+        using ssize_t = SSIZE_T;
+        using socklen_t = int;
+    #endif
     #define platform_getpid _getpid
 #else
     // ── POSIX (Linux, macOS) ────────────────────────────────
