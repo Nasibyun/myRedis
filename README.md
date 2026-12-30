@@ -18,6 +18,9 @@ It also includes an interactive web playground that allows users to execute data
 [GitHub Repository](https://github.com/Nasibyun/myRedis) · [Deployment Guide](DEPLOY.md) · [Design Decisions](docs/design_decisions.md)
 
 ---
+## Live Demo
+
+Vercel : [https://myredis-playground.onrender.com/](https://myredis-playground.onrender.com/)
 
 ## Overview
 
